@@ -189,7 +189,7 @@ def parse_scope(document):
     if not low <= _value(router) <= high:
         _fail()
     floor = _count(scope["lease_floor"], MIN_LEASE, MAX_LEASE)
-    ceiling = _count(scope["lease_ceiling"], MIN_LEASE, MAX_LEASE - 1)
+    ceiling = _count(scope["lease_ceiling"], MIN_LEASE, MAX_LEASE)
     if not floor < ceiling:
         _fail()
     servers = document["servers"]
@@ -302,6 +302,8 @@ def clamp_lease(state, lease):
     value = _count(lease, 0, MAX_LEASE)
     if value < state["floor"]:
         return state["floor"]
+    if value > state["ceiling"]:
+        return state["ceiling"]
     return value
 
 
@@ -321,11 +323,12 @@ def server_trusted(state, message):
 
 def _message_reason(state, fields):
     low, high = _hosts(state["network"])
-    if not low <= _value(fields["yiaddr"]) <= high:
+    yiaddr = fields["yiaddr"]
+    if not low <= _value(yiaddr) <= high:
         return "bad_message"
-    if fields["yiaddr"] == fields["server"]:
+    if yiaddr == state["router"]:
         return "yiaddr_reserved"
-    if fields["yiaddr"] == fields["server"]:
+    if any(yiaddr == entry["server"] for entry in state["servers"]):
         return "yiaddr_reserved"
     if fields["lease"] < MIN_LEASE:
         return "bad_message"
@@ -333,28 +336,36 @@ def _message_reason(state, fields):
 
 
 def _server_reason(state, fields):
+    """Clause 7: match address, then MAC, then port, in that order."""
     for entry in state["servers"]:
         if entry["server"] != fields["server"]:
             continue
+        if entry["mac"] != fields["server_mac"]:
+            return "server_spoof"
+        if entry["port"] != fields["port"]:
+            return "server_port"
         return ""
     return "rogue_server"
 
 
 def _options_reason(state, fields):
-    if state["router"] not in fields["options"]["router"]:
+    expected_mask = mask_for(state["network"])
+    if fields["options"]["router"] != [state["router"]]:
         return "router_option"
-    if fields["options"]["subnet"].split(".")[:2] != mask_for(state["network"]).split(".")[:2]:
+    if fields["options"]["subnet"] != expected_mask:
         return "subnet_option"
-    if not _in_network(fields["options"]["dns"][0], state["network"]):
-        return "dns_option"
+    for dns in fields["options"]["dns"]:
+        if not _in_network(dns, state["network"]):
+            return "dns_option"
     return ""
 
 
 def _static_reason(state, fields):
+    """A reserved address may be offered only to the reserved client MAC."""
     for entry in state["static"]:
         if entry["address"] != fields["yiaddr"]:
             continue
-        if entry["mac"] == fields["chaddr"]:
+        if entry["mac"] != fields["chaddr"]:
             return "static_conflict"
     return ""
 
@@ -364,7 +375,7 @@ def _reject(stage, reason):
         "state": "denied",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "address": "",
         "client": "",
         "server": "",
